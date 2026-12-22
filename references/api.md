@@ -1,12 +1,13 @@
 # Kagi command recovery
 
 Each command prints one JSON line. Success has `ok: true`. Failure exits with
-code 1 and includes `ok: false`, `error` and `hint`. Use the table only as needed.
+code 1 and includes `ok: false`, `error` and `hint`. Input errors also give the
+`field` to correct. Use the table only as needed.
 
 | Error | Recovery |
 | --- | --- |
 | `node_unsupported` | Use a patched Node.js release ≥22. The script blocks 26.15.0. |
-| `invalid_input` | Check flags, Safe ID, calls, origin and private file permissions. Reject links in the identity directory. Never inspect key contents. |
+| `invalid_input` | Correct the named `field`. If none is given, check flags, Safe ID, calls, origin and private file permissions. Reject links in the identity directory. Never inspect key contents. |
 | `not_paired` | Run `scopes`. For a missing or revoked grant, ask a current owner to approve a new request. Verify with `read`. |
 | `grant_expired` | Request a new grant from a current owner. Verify access and preview again. |
 | `owner_changed` | Stop. Verify current owners in Kagi. Have a current owner revoke the old grant and approve a new one. |
@@ -40,7 +41,7 @@ A missing local binding gives `access: null` on reads.
 
 ## Draft checks
 
-Use lowercase addresses, minimal hex values and even-length hex calldata.
+Use lowercase or EIP-55 checksummed addresses, minimal hex values and even-length hex calldata.
 Supply transfer amounts in integer base units. Preview and confirm with the
 same service, Safe, calls and pairing. Only a matching acceptance receipt
 establishes successful publication. A published draft still requires Safe
