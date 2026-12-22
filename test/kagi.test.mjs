@@ -452,7 +452,7 @@ test('invalid calls, flags, Safe IDs and noncanonical origins fail before networ
   for (const [args, input] of [
     [[], '[]'], [[], 'null'], [[], json(Array(501).fill(calls[0]))],
     [[], json([{ ...calls[0], value: '0x01' }])],
-    [[], json([{ ...calls[0], to: hex('A', 40) }])],
+    [[], json([{ ...calls[0], to: hex('A', 40) }])], [[], '[null]'],
     [[], json([{ ...calls[0], data: '0xabc' }])],
     [[], json([{ ...calls[0], extra: true }])],
     [['--calls', json(calls), '--preview', '--confirm', 'a']],
@@ -470,6 +470,55 @@ test('invalid calls, flags, Safe IDs and noncanonical origins fail before networ
     assert.equal((await m.local(['request', '--safe', value])).error, 'invalid_input')
   }
   assert.equal((await m.local(['request', '--safe', safe, '--safe', safe])).error, 'invalid_input')
+  assert.deepEqual(m.events, [])
+})
+
+test('checksummed addresses are verified and normalised before anything is signed or shown', async t => {
+  const { run } = fixture(t)
+  const checksums = ['0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed', '0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d359',
+    '0xdbF03B407c01E7cD3CBea99509d93f8DDDC8C6FB', '0xD1220A0cf47c7B9Be7A2E6BA89F429762e7b9aDb']
+  const result = await run(['request', ...checksums.flatMap(a => ['--safe', 'eip155:1:' + a])])
+  assert.ok(result.ok)
+  const expected = checksums.map(a => 'eip155:1:' + a.toLowerCase()).sort()
+  assert.deepEqual(result.targets.map(target => target.safe_id), expected)
+  const both = [checksums[0], checksums[0].toLowerCase()].flatMap(a => ['--safe', 'eip155:1:' + a])
+  assert.equal((await run(['request', ...both])).hint, 'Check --safe. Give each Safe once.')
+  const typo = await run(['request', '--safe', 'eip155:1:' + checksums[0].replace('aA', 'Aa')])
+  assert.deepEqual([typo.error, typo.field], ['invalid_input', '--safe'])
+  assert.match(typo.hint, /checksum does not match/)
+
+  const m = await mock(t)
+  await m.pair()
+  const lower = checksums[0].toLowerCase()
+  const preview = await m.forSafe('propose', ['--preview'], json([{ ...calls[0], to: checksums[0] }]))
+  assert.equal(preview.calls[0].to, lower)
+  assert.deepEqual(await m.forSafe('propose', ['--preview', '--transfer', 'native', lower, '16']), preview)
+})
+
+test('input errors name the field and never echo its value', async t => {
+  const m = await mock(t)
+  await m.pair()
+  const call = change => json([calls[0], { ...calls[0], ...change }])
+  for (const [args, input, field] of [
+    [[], call({ to: '0x12' }), 'calls[1].to'], [[], call({ value: '16' }), 'calls[1].value'],
+    [[], call({ data: '0xabc' }), 'calls[1].data'], [[], call({ extra: true }), 'calls[1]'],
+    [[], '{', 'calls'], [[], '[]', 'calls'],
+    [['--transfer', 'usdc', recipient, '1'], '', '--transfer token'],
+    [['--transfer', 'native', 'alice.eth', '1'], '', '--transfer to'],
+    [['--transfer', 'native', recipient, '1.5'], '', '--transfer amount'],
+    [['--id', 'draft'], json(calls), '--id'], [['--confirm'], json(calls), '--confirm'],
+    [['--owner-key', 'secret'], '', 'flags'],
+  ]) {
+    const result = await m.forSafe('propose', args, input)
+    assert.deepEqual([result.error, result.field], ['invalid_input', field])
+    assert.ok(result.hint.startsWith(`Check ${field}. `), result.hint)
+    assert.doesNotMatch(result.hint, /alice|usdc|secret|1\.5/)
+  }
+  for (const [args, field] of [
+    [['read', '--safe', address], '--safe'], [['read'], '--safe'], [['connect-start', 'abc'], 'connection'],
+    [['connect-finish', id, '--timeout', '301'], '--timeout'], [['scopes', '--origin', 'app.kagi.sh'], 'origin'],
+    [['balance'], 'command'],
+  ]) assert.equal((await m.local(args)).field, field)
   assert.deepEqual(m.events, [])
 })
 

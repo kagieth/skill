@@ -19,6 +19,9 @@ const hints = {
 function check(condition, code = 'invalid_input') {
   if (!condition) throw new Error(code)
 }
+function need(condition, field, reason) {
+  if (!condition) throw Object.assign(new Error('invalid_input'), { field, reason })
+}
 const json = JSON.stringify
 const sha = text => crypto.createHash('sha256').update(text).digest('hex')
 const hex = bytes => '0x' + bytes.toString('hex')
@@ -26,6 +29,47 @@ const now = () => Math.floor(Date.now() / 1000)
 const order = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n
 const maxBody = 256 * 1024
 const addr = value => typeof value === 'string' && /^0x[0-9a-f]{40}$/.test(value)
+function keccak256(text) {
+  const block = Buffer.alloc(200)
+  const size = block.write(text, 'latin1')
+  check(size === text.length && size < 136)
+  block[size] ^= 1
+  block[135] ^= 0x80
+  const mask = (1n << 64n) - 1n
+  const rotate = (v, n) => ((v << n) | (v >> (64n - n))) & mask
+  const a = Array.from({ length: 25 }, (_, i) => block.readBigUInt64LE(i * 8))
+  let lfsr = 1
+  for (let round = 0; round < 24; round++) {
+    const c = [0, 1, 2, 3, 4].map(x => a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20])
+    for (let i = 0; i < 25; i++) a[i] ^= c[(i + 4) % 5] ^ rotate(c[(i + 1) % 5], 1n)
+    let x = 1, y = 0, lane = a[1]
+    for (let t = 1; t <= 24; t++) {
+      [x, y] = [y, (2 * x + 3 * y) % 5]
+      const next = a[x + 5 * y]
+      a[x + 5 * y] = rotate(lane, BigInt((t * (t + 1) / 2) % 64))
+      lane = next
+    }
+    for (let row = 0; row < 25; row += 5) {
+      const r = a.slice(row, row + 5)
+      for (let i = 0; i < 5; i++) a[row + i] = r[i] ^ (~r[(i + 1) % 5] & mask & r[(i + 2) % 5])
+    }
+    for (let j = 0; j < 7; j++) {
+      lfsr = ((lfsr << 1) ^ ((lfsr >> 7) * 0x71)) & 0xff
+      if (lfsr & 2) a[0] ^= 1n << BigInt((1 << j) - 1)
+    }
+  }
+  a.slice(0, 4).forEach((v, i) => block.writeBigUInt64LE(v, i * 8))
+  return block.toString('hex', 0, 32)
+}
+function inputAddress(value, field) {
+  need(typeof value === 'string' && /^0x[0-9a-fA-F]{40}$/.test(value), field, 'Use 0x and 40 hex digits.')
+  const lower = value.toLowerCase()
+  if (value === lower) return lower
+  const hash = keccak256(lower.slice(2))
+  const checksum = '0x' + [...lower.slice(2)].map((c, i) => parseInt(hash[i], 16) > 7 ? c.toUpperCase() : c).join('')
+  need(value === checksum, field, 'The address checksum does not match. Copy the address again.')
+  return lower
+}
 const challenge = p => typeof p === 'string' && /^0x[0-9a-f]{32}$/.test(p) && BigInt(p) !== 0n
 const publicKey = k => typeof k === 'string' && /^0x04[0-9a-f]{128}$/.test(k)
 const connectId = /^0x[0-9a-f]{64}$/
@@ -40,7 +84,9 @@ const sessionName = id => `.connect-${id}.json`
 
 function originOf(value) {
   const local = env.KAGI_ALLOW_LOCALHOST === '1' && /^http:\/\/127\.0\.0\.1:\d+$/.test(value)
-  check((local || /^https:\/\/[a-z0-9.-]+(?::\d+)?$/.test(value)) && new URL(value).origin === value)
+  need((local || /^https:\/\/[a-z0-9.-]+(?::\d+)?$/.test(value)) && URL.canParse(value)
+    && new URL(value).origin === value,
+    'origin', 'Use an HTTPS origin without a path.')
   return value
 }
 
@@ -49,6 +95,15 @@ function scope(safe_id) {
   const [, chainId, address] = safe_id.split(':')
   check(BigInt(chainId) < 1n << 256n && BigInt(address))
   return { chainId, address }
+}
+
+function inputSafe(value) {
+  const parts = value.split(':')
+  need(parts.length === 3 && parts[0] === 'eip155' && /^[1-9]\d{0,77}$/.test(parts[1]) && BigInt(parts[1]) < 1n << 256n,
+    '--safe', 'Use eip155:<chain ID>:<address>.')
+  const address = inputAddress(parts[2], '--safe')
+  need(BigInt(address), '--safe', 'The zero address is not a Safe.')
+  return `eip155:${parts[1]}:${address}`
 }
 
 function signer(d) {
@@ -356,24 +411,35 @@ async function finish(id, timeout) {
 }
 
 async function callsFrom({ calls, transfer }) {
-  check(!(calls && transfer))
+  need(!(calls && transfer), '--transfer', 'Use either --calls or --transfer.')
   let list
   if (transfer) {
-    const [token, to, amount] = transfer
-    check(addr(to) && (token === 'native' || addr(token)) && /^(0|[1-9]\d{0,77})$/.test(amount))
+    const token = transfer[0] === 'native' ? 'native' : inputAddress(transfer[0], '--transfer token')
+    const to = inputAddress(transfer[1], '--transfer to')
+    const amount = transfer[2]
+    need(/^(0|[1-9]\d{0,77})$/.test(amount) && BigInt(amount) < 1n << 256n,
+      '--transfer amount', 'Use a whole number of base units below 2^256.')
     const digits = BigInt(amount).toString(16)
-    check(digits.length <= 64)
     list = [token === 'native' ? { to, value: '0x' + digits, data: '0x' }
       : { to: token, value: '0x0', data: '0xa9059cbb' + to.slice(2).padStart(64, '0') + digits.padStart(64, '0') }]
   } else {
-    check(calls !== undefined || !process.stdin.isTTY)
-    list = calls === undefined ? await bounded(process.stdin, maxBody) : JSON.parse(calls)
+    need(calls !== undefined || !process.stdin.isTTY, 'calls', 'Pipe a JSON array of calls or use --calls or --transfer.')
+    try {
+      list = calls === undefined ? await bounded(process.stdin, maxBody) : JSON.parse(calls)
+    } catch {
+      need(false, 'calls', 'Use valid JSON of at most 256 KiB.')
+    }
   }
-  check(Array.isArray(list) && list.length >= 1 && list.length <= 500)
-  return list.map(call => {
-    const { to, value, data } = call
-    check(Object.keys(call).length === 3 && addr(to) && typeof value === 'string' && typeof data === 'string')
-    check(/^0x(0|[1-9a-f][0-9a-f]{0,63})$/.test(value) && /^0x(?:[a-fA-F0-9]{2})*$/.test(data))
+  need(Array.isArray(list) && list.length >= 1 && list.length <= 500, 'calls', 'Use a JSON array of 1 to 500 calls.')
+  return list.map((call, i) => {
+    const field = `calls[${i}]`
+    need(call && typeof call === 'object' && Object.keys(call).sort().join() === 'data,to,value',
+      field, 'Use exactly to, value and data.')
+    const { value, data } = call
+    const to = inputAddress(call.to, field + '.to')
+    need(typeof value === 'string' && /^0x(0|[1-9a-f][0-9a-f]{0,63})$/.test(value),
+      field + '.value', 'Use lowercase hex without leading zeros.')
+    need(typeof data === 'string' && /^0x(?:[a-fA-F0-9]{2})*$/.test(data), field + '.data', 'Use 0x and an even number of hex digits.')
     return { to, value, data: data.toLowerCase() }
   })
 }
@@ -382,8 +448,8 @@ async function propose(origin, safe_id, agent, opts) {
   check(agent, 'not_paired')
   const calls = await callsFrom(opts)
   const id = opts.id ?? crypto.randomUUID()
-  check(/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(id))
-  check(!(opts.preview && opts.confirm))
+  need(/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(id), '--id', 'Use a lowercase version 4 UUID.')
+  need(!(opts.preview && opts.confirm), '--confirm', 'Use either --preview or --confirm.')
   const [{ status, queue_url }] = await live(origin, [agent])
   check(status === 'active', { expired: 'grant_expired', owner_changed: 'owner_changed', pending: 'waiting_approval' }[status] ?? 'not_paired')
   const confirm_digest = sha(['Kagi propose preview v1', origin, safe_id, agent.pair, json(calls)].join('\n')).slice(0, 16)
@@ -407,7 +473,7 @@ async function main(command, ...args) {
     ['read', 'origin safe'], ['request', 'origin safe'],
     ['propose', 'origin safe calls transfer preview confirm id'],
   ])
-  check(flags.has(command))
+  need(flags.has(command), 'command', `Use ${[...flags.keys()].join(', ')}.`)
   const allowed = flags.get(command).split(' ')
   const opts = Object.create(null)
   const ids = []
@@ -415,30 +481,32 @@ async function main(command, ...args) {
   while (args.length) {
     const arg = args.shift()
     if (!arg.startsWith('--')) {
-      check(command.startsWith('connect-') && !input)
+      need(command.startsWith('connect-') && !input, 'arguments', 'Remove the extra value or put its flag before it.')
       input = arg
       continue
     }
     const name = arg.slice(2)
-    check(allowed.includes(name) && opts[name] === undefined)
+    need(allowed.includes(name), 'flags', `Use ${allowed.map(f => '--' + f).join(', ')}.`)
+    need(opts[name] === undefined, arg, 'Use this flag once.')
     const count = name === 'preview' ? 0 : name === 'transfer' ? 3 : 1
     const values = args.splice(0, count)
-    check(values.length === count && values.every(v => v && !v.startsWith('--')))
-    if (name === 'safe') ids.push(values[0])
+    need(values.length === count && values.every(v => v && !v.startsWith('--')), arg, `Add ${count} value${count === 1 ? '' : 's'}.`)
+    if (name === 'safe') ids.push(inputSafe(values[0]))
     else opts[name] = count === 3 ? values : values[0] ?? true
   }
   const link = command === 'connect-start' && input?.match(/^(.+)\/#\/connect\/(0x[0-9a-f]{64})$/)
   const origin = originOf(opts.origin ?? (link ? link[1] : 'https://app.kagi.sh'))
   const names = prepare()
   if (command === 'connect-start') {
-    check(!link || link[1] === origin)
+    need(!link || link[1] === origin, '--origin', 'It differs from the connection link.')
     const id = link ? link[2] : input
-    check(connectId.test(id))
+    need(connectId.test(id), 'connection', 'Use the connection link or ID from Kagi.')
     return start(origin, id)
   }
   if (command === 'connect-finish') {
     const timeout = opts.timeout ?? '45'
-    check(connectId.test(input) && /^\d{1,3}$/.test(timeout) && Number(timeout) <= 300)
+    need(connectId.test(input), 'connection', 'Use the connection ID from connect-start.')
+    need(/^\d{1,3}$/.test(timeout) && Number(timeout) <= 300, '--timeout', 'Use 0 to 300 seconds.')
     return finish(input, Number(timeout))
   }
   if (command === 'scopes') {
@@ -447,8 +515,9 @@ async function main(command, ...args) {
     bindings.sort((a, b) => a.safe_id < b.safe_id ? -1 : 1)
     return { origin, safes: await live(origin, bindings) }
   }
-  check(ids.length >= 1 && ids.length <= (command === 'request' ? 8 : 1) && new Set(ids).size === ids.length)
-  ids.forEach(scope)
+  const most = command === 'request' ? 8 : 1
+  need(ids.length >= 1 && ids.length <= most, '--safe', most === 1 ? 'Give one Safe.' : `Give 1 to ${most} Safes.`)
+  need(new Set(ids).size === ids.length, '--safe', 'Give each Safe once.')
   if (command === 'request') return request(origin, ids.sort())
   const safe_id = ids[0]
   const agent = binding(stem(origin, safe_id))
@@ -465,7 +534,9 @@ try {
   console.log(json({ ok: true, ...await main(...process.argv.slice(2)) }))
 } catch (e) {
   const error = Object.hasOwn(hints, e.message) ? e.message : 'invalid_input'
-  const hint = error === 'uncertain_write' ? hints[error] + ' ' + e.id + '.' : hints[error]
-  console.log(json({ ok: false, error, hint }))
+  const { field } = e
+  const hint = error === 'uncertain_write' ? hints[error] + ' ' + e.id + '.'
+    : field ? `Check ${field}. ${e.reason}` : hints[error]
+  console.log(json({ ok: false, error, field, hint }))
   process.exitCode = 1
 }
